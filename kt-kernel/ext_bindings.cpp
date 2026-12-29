@@ -570,6 +570,57 @@ void bind_moe_module(py::module_& moe_module, const char* name) {
       py::arg("stream_handle"), py::arg("qlen_ptr"), py::arg("k"), py::arg("expert_ids"), py::arg("weights"),
       py::arg("input"), py::arg("output"), py::arg("callback_owners"), py::arg("buffer_owners"));
 #endif
+#if defined(KTRANSFORMERS_USE_CUDA) || defined(KTRANSFORMERS_USE_CUDA_HOST_CALLBACKS)
+  // WZ direct-callback (2026-12-29): CUDA graph host-node direct callback, mirror of the
+  // Ascend path.  A single cudaLaunchHostFunc host node runs MoeClass::forward() INLINE
+  // from the graph host thread: zero TaskQueue/worker-pool thread hop and zero separate
+  // sync host node.  Caller must have staged the D2H inputs into the pinned CPU buffers
+  // on the capture stream BEFORE this is enqueued.  Context lifetime is pinned to the
+  // owning graph via callback_owners (same rule as Ascend).
+  struct CudaGraphDirectContext {
+    std::shared_ptr<MoeClass> moe;
+    int* qlen_ptr;
+    int k;
+    const int64_t* expert_ids;
+    const float* weights;
+    const void* input;
+    void* output;
+    bool incremental;
+  };
+  auto cuda_direct_cb = +[](void* user_data) {
+    auto* ctx = static_cast<CudaGraphDirectContext*>(user_data);
+    ctx->moe->forward(ctx->qlen_ptr, ctx->k, ctx->expert_ids, ctx->weights, ctx->input, ctx->output,
+                      ctx->incremental);
+  };
+  moe_cls.def(
+      "launch_cuda_graph_forward",
+      [cuda_direct_cb](std::shared_ptr<MoeClass> moe, intptr_t stream_handle, intptr_t qlen_ptr, int k, intptr_t expert_ids,
+         intptr_t weights, intptr_t input, intptr_t output, py::list callback_owners, py::tuple buffer_owners,
+         bool incremental) {
+        auto ctx = std::make_unique<CudaGraphDirectContext>(CudaGraphDirectContext{
+            std::move(moe),
+            reinterpret_cast<int*>(qlen_ptr),
+            k,
+            reinterpret_cast<const int64_t*>(expert_ids),
+            reinterpret_cast<const float*>(weights),
+            reinterpret_cast<const void*>(input),
+            reinterpret_cast<void*>(output),
+            incremental,
+        });
+        CudaGraphDirectContext* raw = ctx.get();
+        py::capsule owner(raw, [](void* ptr) { delete static_cast<CudaGraphDirectContext*>(ptr); });
+        ctx.release();
+        callback_owners.append(py::make_tuple(owner, buffer_owners));
+        cudaError_t err = cudaLaunchHostFunc((cudaStream_t)stream_handle, (cudaHostFn_t)cuda_direct_cb, raw);
+        if (err != cudaSuccess) {
+          throw std::runtime_error("cudaLaunchHostFunc(cuda graph direct forward) failed: " +
+                                   std::string(cudaGetErrorString(err)));
+        }
+      },
+      py::arg("stream_handle"), py::arg("qlen_ptr"), py::arg("k"), py::arg("expert_ids"), py::arg("weights"),
+      py::arg("input"), py::arg("output"), py::arg("callback_owners"), py::arg("buffer_owners"),
+      py::arg("incremental") = false);
+#endif
 
   if constexpr (requires(MoeClass& instance) {
                   instance.profile_snapshot();

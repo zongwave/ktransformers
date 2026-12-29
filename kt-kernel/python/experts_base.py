@@ -385,6 +385,7 @@ class BaseMoEWrapper(_MoEBase, ABC):
     """
 
     _layer_has_pending_deferred: Dict[int, bool] = {}
+    _layer_direct_used: Dict[int, bool] = {}
 
     def __init__(
         self,
@@ -789,6 +790,65 @@ class BaseMoEWrapper(_MoEBase, ABC):
         BaseMoEWrapper._layer_has_pending_deferred[self.layer_idx] = False
         return True
 
+    def _cuda_direct_available(self) -> bool:
+        """True when the CUDA graph direct-callback path can be used for this layer."""
+        if os.environ.get("KT_DIRECT_CUDA_FORWARD", "") != "1":
+            return False
+        if not hasattr(self.moe, "launch_cuda_graph_forward"):
+            return False
+        if self.max_deferred_experts_per_token > 0:
+            return False
+        if BaseMoEWrapper._layer_has_pending_deferred.get(self.layer_idx - 1, False):
+            return False
+        return True
+
+    def launch_cuda_graph_forward(self, hidden_states, stream_handle, callback_owners) -> bool:
+        """Register a native CUDA graph host-node that runs the CPU-MoE forward inline.
+
+        Call after the input D2H copies on the capture stream.  Keeps ``callback_owners``
+        alive until the graph (and pending replays) are retired.  Returns False when the
+        caller should fall back to the Python submit/sync path.
+        """
+        launch = getattr(self.moe, "launch_cuda_graph_forward", None)
+        if (
+            hidden_states.device.type != "cuda"
+            or launch is None
+            or self.max_deferred_experts_per_token > 0
+            or BaseMoEWrapper._layer_has_pending_deferred.get(self.layer_idx - 1, False)
+        ):
+            return False
+        self._check_qlen_fits_cpp_buffers(hidden_states)
+        flat_hidden_states = hidden_states.view(-1, hidden_states.shape[-1])
+        (
+            input_tensor_cpu,
+            immediate_experts_ids_cpu,
+            _deferred_experts_ids_cpu,
+            weights_cpu,
+            output_cpu,
+            bsz_tensor_cpu,
+            _output_gpu,
+        ) = KExpertsCPUBuffer.get_buffer(flat_hidden_states, self.num_experts_per_tok)
+        current_slot = self.layer_idx % KExpertsCPUBuffer.buffer_depth
+        bsz_slot_tensor = bsz_tensor_cpu[current_slot]
+        ids_slot = immediate_experts_ids_cpu[current_slot]
+        weights_slot = weights_cpu[current_slot]
+        input_slot = input_tensor_cpu[current_slot]
+        output_slot = output_cpu[current_slot]
+        launch(
+            int(stream_handle),
+            bsz_slot_tensor.data_ptr(),
+            ids_slot.size(-1),
+            ids_slot.data_ptr(),
+            weights_slot.data_ptr(),
+            input_slot.data_ptr(),
+            output_slot.data_ptr(),
+            callback_owners,
+            (bsz_slot_tensor, ids_slot, weights_slot, input_slot, output_slot, self),
+            False,
+        )
+        BaseMoEWrapper._layer_has_pending_deferred[self.layer_idx] = False
+        return True
+
     def submit_forward(
         self,
         hidden_states: torch.Tensor,
@@ -817,9 +877,27 @@ class BaseMoEWrapper(_MoEBase, ABC):
             bsz_tensor_cpu,
             _output_gpu,
         ) = _buffers
-        bsz_slot_tensor = bsz_tensor_cpu[current_slot]
 
-        bypass = _should_bypass_stream_callback(hidden_states.device)
+        # WZ direct-callback (2026-12-29): during CUDA graph capture with
+        # KT_DIRECT_CUDA_FORWARD=1, register ONE native host node that runs the
+        # CPU-MoE forward inline (no TaskQueue hop, no separate sync host node).
+        # The buffer D2H copies were already issued by _prepare_forward_cpu_buffers
+        # on the capture stream; the host node is ordered after them, and the
+        # later H2D (in sync_forward) is ordered after the host node.
+        if (
+            hidden_states.device.type == "cuda"
+            and self._cuda_direct_available()
+            and torch.cuda.is_current_stream_capturing()
+        ):
+            BaseMoEWrapper._layer_direct_used[self.layer_idx] = True
+            owners = getattr(self, "_cuda_graph_callback_owners", None)
+            if owners is None:
+                owners = list()
+                self._cuda_graph_callback_owners = owners
+            self.launch_cuda_graph_forward(hidden_states, int(cuda_stream), owners)
+            return
+        BaseMoEWrapper._layer_direct_used[self.layer_idx] = False
+
         # NPU only: submit the CPU-MoE synchronously on this host thread.
         # ``submit_with_cuda_stream`` enqueues it via an ACL host callback whose
         # firing is not host-observable (NO_BLOCK) -> a later host-side drain can
@@ -906,6 +984,13 @@ class BaseMoEWrapper(_MoEBase, ABC):
             output_gpu: Output tensor on GPU
         """
         flat_hidden_states = hidden_states.view(-1, hidden_states.shape[-1])
+
+        # WZ direct-callback: the inline host node already finished the CPU forward;
+        # only the H2D copy is needed (ordered after the host node by the stream).
+        if BaseMoEWrapper._layer_direct_used.get(self.layer_idx, False):
+            BaseMoEWrapper._layer_direct_used[self.layer_idx] = False
+            return self.copy_forward_output_to_device(hidden_states)
+
         (
             _input_tensor_cpu,
             _immediate_experts_ids_cpu,
